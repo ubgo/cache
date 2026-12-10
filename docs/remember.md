@@ -21,7 +21,11 @@ type User struct{ ID int; Name string }
 ### `Remember[T](ctx, c, key, ttl, fn, opts...) (T, error)`
 
 One-line: cache-aside in a single call, with concurrent misses collapsed to
-exactly one loader call (single-flight, scoped per cache instance).
+exactly one loader call (single-flight, scoped per cache instance). The flight
+reads the key once more before it loads, so a caller whose read missed just
+before another caller's load stored the value, and that joins only after that
+flight ended, gets the stored value instead of loading again (a slow backend,
+such as a database pool under load, makes that window real).
 
 Use cases:
 - Cache an expensive DB/RPC read keyed by ID.

@@ -6,9 +6,18 @@ minor bumps may break — see PLAN §13).
 
 ## [Unreleased]
 
+## [v0.1.1] - 2026-12-10
+
+### Fixed
+
+- `Remember` loaded twice for one key when a caller's read missed just before another caller's load stored the value and that caller reached the single flight only after the first flight had ended: it started a second flight and called the loader again. On a slow backend (cache-pg on Postgres under the race detector, 4 of 10 runs) the shared conformance case `RememberSingleFlight` saw two loads. The flight now reads the key once more before loading and returns a value (or a negative entry) that is still fresh. One extra read per load; no change for a hit.
+
 ### Changed
 
 - Licensed under Apache-2.0. The previous LICENSE file was a source-available text copied from another project by mistake.
+- A private-names guard for contributors: `scripts/check-names.sh` and its `.githooks` (pre-commit, commit-msg, pre-push).
+
+## [v0.1.0] - 2026-05-19
 
 ### Added
 

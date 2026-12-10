@@ -202,8 +202,14 @@ func Remember[T any](ctx context.Context, c Cache, key string, ttl time.Duration
 		return zero, err
 	}
 
-	// Miss (or expired beyond SWR): single-flight the loader.
+	// Miss (or expired beyond SWR): single-flight the loader. The flight
+	// first reads the key again: a caller whose read missed just before an
+	// earlier flight stored the value, and that reaches Do only after that
+	// flight ended, would otherwise start a second flight and load again.
 	res, _, err := loaderFlight(c).Do(key, func() (any, error) {
+		if v, ok, ferr := freshHit[T](ctx, c, key, cfg); ok {
+			return v, ferr
+		}
 		return loadAndStore(ctx, c, key, ttl, fn, cfg)
 	})
 	if err != nil {
@@ -224,6 +230,30 @@ func Remember[T any](ctx context.Context, c Cache, key string, ttl time.Duration
 		return zero, err
 	}
 	return res.(T), nil
+}
+
+// freshHit reports whether key holds an envelope that is still fresh (before
+// its soft expiry): its value, or ErrNotFound for a fresh negative entry. A
+// stale, undecodable or missing entry is not a hit, and neither is a read
+// error (the load that follows reports what it meets).
+func freshHit[T any](ctx context.Context, c Cache, key string, cfg rememberCfg) (T, bool, error) {
+	var zero T
+	raw, err := c.Get(ctx, key)
+	if err != nil {
+		return zero, false, nil
+	}
+	env, ok := decodeEnvelope(raw)
+	if !ok || !cfg.clock().Before(env.Soft) {
+		return zero, false, nil
+	}
+	if env.Missing {
+		return zero, true, ErrNotFound
+	}
+	v, err := decodeT[T](cfg, env.Data)
+	if err != nil {
+		return zero, false, nil
+	}
+	return v, true, nil
 }
 
 func decodeEnvelope(raw []byte) (envelope, bool) {

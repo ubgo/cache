@@ -219,3 +219,84 @@ func TestInstrumentCountsHitsAndMisses(t *testing.T) {
 		t.Fatalf("instrumented stats wrong: %+v", s)
 	}
 }
+
+// staleMissCache is a Cache whose first Get blocks until released and then
+// reports a miss, whatever the store holds: the read of a caller that missed
+// just before another caller's load stored the value.
+type staleMissCache struct {
+	cache.Cache
+	first   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *staleMissCache) Get(ctx context.Context, key string) ([]byte, error) {
+	if s.first.CompareAndSwap(false, true) {
+		close(s.entered)
+		<-s.release
+		return nil, cache.ErrNotFound
+	}
+	return s.Cache.Get(ctx, key)
+}
+
+// TestRememberLoadsOnceWhenAMissArrivesAfterTheFlight is the race a slow
+// backend (a database pool under load) exposes: caller B reads a miss, caller
+// A then loads and stores the value in a flight that ends, and only then does
+// B reach the single flight. B must find A's value, not load a second time.
+func TestRememberLoadsOnceWhenAMissArrivesAfterTheFlight(t *testing.T) {
+	ctx := context.Background()
+	c := &staleMissCache{Cache: cachetest.NewMock(), entered: make(chan struct{}), release: make(chan struct{})}
+	var calls int64
+	load := func(context.Context) (string, error) {
+		atomic.AddInt64(&calls, 1)
+		return "value", nil
+	}
+	done := make(chan string)
+	go func() {
+		v, err := cache.Remember(ctx, c, "k", time.Minute, load)
+		if err != nil {
+			t.Errorf("B: %v", err)
+		}
+		done <- v
+	}()
+	<-c.entered
+	if v, err := cache.Remember(ctx, c, "k", time.Minute, load); err != nil || v != "value" {
+		t.Fatalf("A: %q, %v", v, err)
+	}
+	close(c.release)
+	if v := <-done; v != "value" {
+		t.Fatalf("B: %q", v)
+	}
+	if n := atomic.LoadInt64(&calls); n != 1 {
+		t.Fatalf("loader called %d times, want 1", n)
+	}
+}
+
+// TestRememberFlightHonoursAFreshNegativeEntry is the same race when the
+// first load found nothing and negative caching stored that: B, arriving
+// after the flight, gets ErrNotFound from the stored entry without loading.
+func TestRememberFlightHonoursAFreshNegativeEntry(t *testing.T) {
+	ctx := context.Background()
+	c := &staleMissCache{Cache: cachetest.NewMock(), entered: make(chan struct{}), release: make(chan struct{})}
+	var calls int64
+	load := func(context.Context) (string, error) {
+		atomic.AddInt64(&calls, 1)
+		return "", cache.ErrNotFound
+	}
+	done := make(chan error)
+	go func() {
+		_, err := cache.Remember(ctx, c, "k", time.Minute, load, cache.WithNegativeTTL(time.Minute))
+		done <- err
+	}()
+	<-c.entered
+	if _, err := cache.Remember(ctx, c, "k", time.Minute, load, cache.WithNegativeTTL(time.Minute)); err != cache.ErrNotFound {
+		t.Fatalf("A: %v, want ErrNotFound", err)
+	}
+	close(c.release)
+	if err := <-done; err != cache.ErrNotFound {
+		t.Fatalf("B: %v, want ErrNotFound", err)
+	}
+	if n := atomic.LoadInt64(&calls); n != 1 {
+		t.Fatalf("loader called %d times, want 1", n)
+	}
+}
