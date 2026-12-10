@@ -68,6 +68,10 @@ When you change the core interface, run the gate **here**, then run the gate in 
 - Keep the hot path allocation-light; benchmark with `task bench` if you touch `Remember`, the codec path, or single-flight.
 - Decorators must implement the full `Cache` interface and add a `var _ Cache = (*T)(nil)` assertion.
 
+## Private names
+
+This repository is public: code, docs, tests and commit messages use synthetic names only (acme, example.com, alice). `scripts/check-names.sh` refuses a private name (read from `~/.config/names-guard/terms.txt`, never from the repo) in staged lines, commit messages and pushed commits; activate its hooks once per clone with `git config core.hooksPath .githooks`.
+
 ## Commit & PR conventions
 
 - One logical change per commit; present-tense, imperative subject (`add stale-if-error to Remember`, `fix Warm cancellation race`).
