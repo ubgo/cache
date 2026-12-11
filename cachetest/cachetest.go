@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -250,33 +251,98 @@ func Run(t *testing.T, factory Factory) {
 		}
 	})
 
+	// RememberSingleFlight holds the first load open and starts the other
+	// callers only while it provably runs, so the case never depends on the
+	// scheduler or the backend's speed to produce the overlap. Every follower's
+	// read is seen to miss while the load is held; only then is the load
+	// released. A cache that lets a follower load too fails every run.
 	t.Run("RememberSingleFlight", func(t *testing.T) {
-		c := factory(t)
-		var calls int64
-		var mu sync.Mutex
-		load := func(ctx context.Context) (string, error) {
-			mu.Lock()
-			calls++
-			mu.Unlock()
-			time.Sleep(30 * time.Millisecond)
+		c := &countingGets{Cache: factory(t)}
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int64
+		load := func(context.Context) (string, error) {
+			if calls.Add(1) == 1 {
+				close(started)
+			}
+			<-release
 			return "value", nil
 		}
+		const followers = 30
 		var wg sync.WaitGroup
-		for i := 0; i < 30; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				v, err := cache.Remember(ctx, c, "k", time.Minute, load)
-				if err != nil || v != "value" {
-					t.Errorf("remember: %q %v", v, err)
-				}
-			}()
+		remember := func(who string) {
+			defer wg.Done()
+			if v, err := cache.Remember(ctx, c, "k", time.Minute, load); err != nil || v != "value" {
+				t.Errorf("%s: remember: %q %v", who, v, err)
+			}
 		}
+		wg.Add(1)
+		go remember("first")
+		if !waitFor(func() bool { return isClosed(started) }) {
+			close(release)
+			t.Fatal("the first Remember never called its loader")
+		}
+		before := c.gets.Load()
+		for i := 0; i < followers; i++ {
+			wg.Add(1)
+			go remember(fmt.Sprintf("follower %d", i))
+		}
+		// Each follower reads the key once before it joins the flight. Those
+		// reads happen while the load is held, so each one missed.
+		if !waitFor(func() bool { return c.gets.Load() >= before+followers }) {
+			close(release)
+			wg.Wait()
+			t.Fatalf("only %d of %d followers read the key while the load was held", c.gets.Load()-before, followers)
+		}
+		close(release)
 		wg.Wait()
-		mu.Lock()
-		defer mu.Unlock()
-		if calls != 1 {
-			t.Fatalf("single-flight failed: loader called %d times, want 1", calls)
+		if n := calls.Load(); n != 1 {
+			t.Fatalf("single-flight failed: loader called %d times, want 1", n)
+		}
+		// Released: the value is stored and served without another load.
+		if _, err := c.Get(ctx, "k"); err != nil {
+			t.Fatalf("value not stored after the load: %v", err)
+		}
+		if v, err := cache.Remember(ctx, c, "k", time.Minute, load); err != nil || v != "value" || calls.Load() != 1 {
+			t.Fatalf("after release: %q %v, loader called %d times, want 1", v, err, calls.Load())
+		}
+	})
+
+	// RememberLateMissLoadsOnce is the interleaving a slow backend exposes:
+	// caller B reads a miss, caller A then loads and stores the value in a
+	// flight that ends, and only then does B reach the single flight. B must
+	// get A's value from the cache, not load again. B's miss is held open by
+	// a wrapper, so the order is fixed; the backend must serve A's write to
+	// the next read.
+	t.Run("RememberLateMissLoadsOnce", func(t *testing.T) {
+		c := &heldMiss{Cache: factory(t), entered: make(chan struct{}), release: make(chan struct{})}
+		var calls atomic.Int64
+		load := func(context.Context) (string, error) {
+			calls.Add(1)
+			return "value", nil
+		}
+		done := make(chan error, 1)
+		go func() {
+			v, err := cache.Remember(ctx, c, "k", time.Minute, load)
+			if err == nil && v != "value" {
+				err = fmt.Errorf("got %q", v)
+			}
+			done <- err
+		}()
+		if !waitFor(func() bool { return isClosed(c.entered) }) {
+			close(c.release)
+			t.Fatal("B's Remember never read the key")
+		}
+		if v, err := cache.Remember(ctx, c, "k", time.Minute, load); err != nil || v != "value" {
+			close(c.release)
+			t.Fatalf("A: %q %v", v, err)
+		}
+		close(c.release)
+		if err := <-done; err != nil {
+			t.Fatalf("B: %v", err)
+		}
+		if n := calls.Load(); n != 1 {
+			t.Fatalf("loader called %d times, want 1", n)
 		}
 	})
 
@@ -337,6 +403,60 @@ func Bench(b *testing.B, factory func(b *testing.B) cache.Cache) {
 			_, _ = cache.Remember(ctx, c, "k", time.Hour, load)
 		}
 	})
+}
+
+// countingGets counts Get calls so a case can see that a caller has read
+// the key.
+type countingGets struct {
+	cache.Cache
+	gets atomic.Int64
+}
+
+func (c *countingGets) Get(ctx context.Context, key string) ([]byte, error) {
+	c.gets.Add(1)
+	return c.Cache.Get(ctx, key)
+}
+
+// heldMiss reports a miss for its first Get, whatever the store holds, and
+// returns it only after release is closed: the read of a caller that missed
+// just before another caller's load stored the value. Later Gets reach the
+// backend.
+type heldMiss struct {
+	cache.Cache
+	first   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (h *heldMiss) Get(ctx context.Context, key string) ([]byte, error) {
+	if h.first.CompareAndSwap(false, true) {
+		close(h.entered)
+		<-h.release
+		return nil, cache.ErrNotFound
+	}
+	return h.Cache.Get(ctx, key)
+}
+
+// waitFor polls cond until it holds or 10 seconds pass, so a broken
+// implementation fails the case instead of hanging the suite.
+func waitFor(cond func() bool) bool {
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return true
+}
+
+func isClosed(ch chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
 }
 
 func key(i int) string { return fmt.Sprintf("key:%d", i) }

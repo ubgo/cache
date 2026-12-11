@@ -6,6 +6,13 @@ minor bumps may break — see PLAN §13).
 
 ## [Unreleased]
 
+## [v0.1.2] - 2026-12-11
+
+### Changed
+
+- `cachetest`: the conformance case `RememberSingleFlight` no longer races for the overlap. It started 30 callers against a loader that slept 30 ms and hoped they met inside the load; on a slow backend some arrived after the load had ended, which is how cache-pg's CI saw two loads with cache v0.1.0. The case now holds the first load open, starts the other callers while it runs, waits until every one of them has read the key (a miss), then releases the load and asserts one load and a stored value. A cache whose `Remember` lets a second caller load fails every run instead of sometimes.
+- `cachetest`: new conformance case `RememberLateMissLoadsOnce` fixes the order of the race v0.1.1 fixed: caller B's read misses, caller A loads and stores in a flight that ends, then B reaches the flight. B must get A's value, so an adapter must serve a write to the next read. It fails every run on v0.1.0's `Remember`. Every adapter picks both cases up when it moves to this version; cache-mem, cache-tiered, cache-redis (miniredis) and cache-pg (Postgres and SQLite) pass them.
+
 ## [v0.1.1] - 2026-12-10
 
 ### Fixed
